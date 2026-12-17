@@ -1,6 +1,6 @@
 // emmi-tusk battle bot — original controller by Tim Muse Mad.
-// Strategy: objective-first split squad, BFS terrain-aware pathing,
-// focus-fire lowest-HP contact, halt-to-shoot for accuracy, artillery dodge.
+// v2: 3-MBT squad holds centre objective together, BFS terrain-aware pathing,
+// objective entry before duelling, fire only in effective range while steady.
 const FP = 65536;
 let H = null, fields = [], mem = new Map(), unblock = new Map();
 
@@ -55,8 +55,9 @@ function allyInLane(u, tx, ty, units) {
   return false;
 }
 
+
 globalThis.controller = {
-  draft(h) { return ["mbt", "mbt", "scout", "scout"]; },
+  draft(h) { return ["mbt", "mbt", "mbt"]; },
   hello(h) {
     H = h; mem = new Map(); unblock = new Map();
     fields = h.objectives.map(fieldFor);
@@ -64,42 +65,55 @@ globalThis.controller = {
   tick(o) {
     if (!H) return { units: [] };
     const units = o.units.filter(u => u.alive);
-    // contact memory
     for (const c of o.contacts) mem.set(c.id, { ...c, seen: o.tick });
-    for (const [id, m] of mem) if (o.tick - m.seen > 160) mem.delete(id);
+    for (const [id, m] of mem) if (o.tick - m.seen > 120) mem.delete(id);
     const contacts = [...mem.values()];
-    // objective assignment: scouts -> flank objectives, mbts -> heaviest/centre
     const objs = H.objectives.map((ob, i) => ({ ...ob, i, state: o.objectives[i] ? o.objectives[i].state : 'empty', owner: o.objectives[i] ? o.objectives[i].owner : null }));
-    const sorted = [...objs].sort((a, b) => b.weight - a.weight);
+    const centre = [...objs].sort((a,b)=>b.weight-a.weight)[0];
+    const flanks = objs.filter(x=>x.i!==centre.i).sort((a,b)=>b.weight-a.weight);
+    // assignment: scouts split flanks, heavies centre; lone scout takes nearer flank
+    const scouts = units.filter(u=>u.kind==='scout'||u.kind==='drone');
+    const heavies = units.filter(u=>!(u.kind==='scout'||u.kind==='drone'));
+    const assign = new Map();
+    scouts.forEach((u,idx)=>{
+      let dest = centre;
+      // one scout grabs nearest flank early, returns if centre contested/lost
+      if (idx===0 && flanks.length && o.tick<900) {
+        const near=[...flanks].sort((a,b)=>Math.hypot(a.x-u.x,a.y-u.y)-Math.hypot(b.x-u.x,b.y-u.y))[0];
+        if (near.owner!==o.side) dest=near;
+      }
+      assign.set(u.id, dest);
+    });
+    heavies.forEach((u,idx)=>{
+      let dest = centre;
+      // before centre opens, nearest heavy stages centre, others grab nearest flank
+      // heavies stay together at centre
+      assign.set(u.id, dest);
+    });
     const orders = [];
-    let scoutIdx = 0, mbtIdx = 0;
+    const slotOf = new Map(); units.forEach((u,i)=>slotOf.set(u.id,i));
     for (const u of o.units) {
       if (!u.alive) continue;
       const rules = H.rules.units[u.kind] || {};
       const gun = rules.gun || {};
       const range = gun.maxRange || 18 * FP;
-      // target: lowest hp contact in range, else nearest remembered
       let tgt = null, td = 1e18;
       for (const c of contacts) {
         const d = Math.hypot(c.x - u.x, c.y - u.y);
-        const score = d / FP + (c.hpFrac / FP) * 14;
+        const score = d / FP + (c.hpFrac / FP) * 6;
         if (score < td) { td = score; tgt = c; }
       }
       const tgtDist = tgt ? Math.hypot(tgt.x - u.x, tgt.y - u.y) : 1e18;
       const fresh = tgt && o.tick - tgt.seen <= 2;
-      // destination objective
-      let dest;
-      dest = sorted.find(x => x.owner !== o.side) || sorted[0];
-      if (u.kind === 'scout') scoutIdx++; else mbtIdx++;
-      // if our objective held by us and no enemy near, push to contested/enemy objective
-      if (dest.owner === o.side && tgtDist > 22 * FP) {
-        const alt = sorted.find(x => x.owner !== o.side);
-        if (alt) dest = alt;
-      }
-      // waypoint via BFS gradient
+      const dest = assign.get(u.id) || centre;
+      // spread slots inside objective radius
+      const slot = slotOf.get(u.id) || 0;
+      const offs = [[0,0],[3,2],[-3,2],[2,-3],[-2,-3]];
+      const off = offs[slot % offs.length];
+      const gx = dest.x + off[0]*FP, gy = dest.y + off[1]*FP;
       const W = H.map.width, f = fields[dest.i];
       const ux = Math.floor(u.x / FP), uy = Math.floor(u.y / FP);
-      let wx = dest.x, wy = dest.y, best = f[uy * W + ux];
+      let wx = gx, wy = gy, best = f[uy * W + ux];
       for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
         const nx = ux + dx, ny = uy + dy;
         if (!passable(nx, ny)) continue;
@@ -107,36 +121,41 @@ globalThis.controller = {
         if (v < best) { best = v; wx = (nx + 0.5) * FP; wy = (ny + 0.5) * FP; }
       }
       const distObj = Math.hypot(dest.x - u.x, dest.y - u.y);
-      const inObj = distObj < (dest.radius || 4 * FP);
+      const inObj = distObj < (dest.radius || 4 * FP) * 0.92;
       let tx = wx, ty = wy, throttle = FP;
-      // combat positioning: halt in effective range, close if too far, back off if point blank & fragile
-      if (fresh && tgtDist < range * 1.25) {
-        if (tgtDist > range * 0.82) { tx = tgt.x; ty = tgt.y; }
-        else if (u.kind === 'scout' && tgtDist < 6 * FP) { tx = u.x * 2 - tgt.x; ty = u.y * 2 - tgt.y; }
+      if (inObj) {
+        // hold the point: settle to slot, then halt and face threat
+        if (Math.hypot(gx-u.x, gy-u.y) > 1.6*FP) { tx=gx; ty=gy; }
         else throttle = 0;
-      } else if (inObj && dest.owner === o.side) throttle = 0;
-      // artillery dodge
+        if (u.kind==='scout' && fresh && tgtDist < 7*FP && u.hp < u.maxHp*0.45) {
+          tx = u.x*2-tgt.x; ty = u.y*2-tgt.y; throttle = FP;
+        }
+      } else if (fresh && tgtDist < 8*FP && u.kind!=='scout') {
+        // point-blank heavy: halt and fight rather than drive past
+        throttle = 0;
+      }
       for (const inc of (o.incoming || [])) {
         if (Math.hypot(inc.x - u.x, inc.y - u.y) < 5 * FP && inc.ticks < 30) {
           tx = u.x + (u.y - inc.y); ty = u.y - (u.x - inc.x); throttle = FP;
         }
       }
-      // unblock manoeuvre
       const ub = unblock.get(u.id) || 0;
-      if (u.blocked && o.tick > ub) unblock.set(u.id, o.tick + 18);
+      if (u.blocked && o.tick > ub) unblock.set(u.id, o.tick + 14);
       let order = { id: u.id };
       if (o.tick < (unblock.get(u.id) || 0) && u.blocked) {
-        order.throttle = -FP; order.steer = FP;
+        order.throttle = -FP; order.steer = (slot%2? FP : -FP);
       } else {
         const s = steerTo(u, tx, ty);
         order.steer = s.steer;
-        order.throttle = throttle === 0 ? 0 : (s.diff > 700 ? Math.round(FP * 0.25) : FP);
+        order.throttle = throttle === 0 ? 0 : (s.diff > 700 ? Math.round(FP * 0.3) : FP);
         if (!o.canMove) { delete order.throttle; delete order.steer; }
       }
-      // fire control with lead + friendly lane check
-      if (fresh && tgtDist < range * (u.kind==='mbt'?0.78:0.97) && u.reload <= 0 && u.ammo !== 0) {
+      // fire discipline: effective range only, halted or close, aimed, lane clear
+      const fireFrac = u.kind==='mbt' ? 0.72 : 0.88;
+      const steady = Math.abs(u.speed||0) < 900 || tgtDist < 10*FP;
+      if (fresh && tgtDist < range * fireFrac && u.reload <= 0 && u.ammo !== 0 && steady) {
         const shell = gun.shellSpeed || 2.5 * FP;
-        const lead = Math.min(30, tgtDist / Math.max(1, shell));
+        const lead = Math.min(24, tgtDist / Math.max(1, shell));
         const vx = Math.cos(tgt.heading * 2 * Math.PI / 4096) * (tgt.speed || 0);
         const vy = Math.sin(tgt.heading * 2 * Math.PI / 4096) * (tgt.speed || 0);
         const ax = Math.round(tgt.x + vx * lead), ay = Math.round(tgt.y + vy * lead);
@@ -144,8 +163,8 @@ globalThis.controller = {
         const wantA = Math.atan2(ay-u.y, ax-u.x)*4096/(2*Math.PI);
         const aimed = Math.abs(angDiff(wantA, u.turret)) <= Math.max(20,(gun.aimTolerance||50));
         if (aimed && !allyInLane(u, ax, ay, units)) order.fire = true;
-        if (u.kind === 'scout') { const s = steerTo(u, ax, ay); order.steer = s.steer; }
-      } else if (tgt && tgtDist < range * 1.4) {
+        if (u.kind === 'scout' && throttle===0) { const s = steerTo(u, ax, ay); order.steer = s.steer; }
+      } else if (tgt && tgtDist < range * 1.2) {
         order.aimAt = [Math.round(tgt.x), Math.round(tgt.y)];
       }
       orders.push(order);
